@@ -1,0 +1,145 @@
+name: i115387-github-hosted-egress-probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: Probe authorized Jenkins and GKE endpoints
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Collect runner egress and exact HTTP TLS evidence
+        shell: bash
+        run: |
+          set +e
+          mkdir -p evidence
+          {
+            echo "probe_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "github_repository=${GITHUB_REPOSITORY}"
+            echo "github_run_id=${GITHUB_RUN_ID}"
+            echo "github_run_attempt=${GITHUB_RUN_ATTEMPT}"
+            echo "runner_environment=${RUNNER_ENVIRONMENT}"
+            echo "runner_os=${RUNNER_OS}"
+            echo "runner_arch=${RUNNER_ARCH}"
+            echo "github_actions=${GITHUB_ACTIONS}"
+          } | tee evidence/runner.txt
+
+          : > evidence/egress_ip.txt
+          for spec in \
+            'ipify|https://api.ipify.org' \
+            'aws_checkip|https://checkip.amazonaws.com' \
+            'ifconfig_me|https://ifconfig.me/ip' \
+            'icanhazip|https://icanhazip.com'
+          do
+            label="${spec%%|*}"
+            url="${spec#*|}"
+            value="$(curl -4 -sS --connect-timeout 4 --max-time 10 "$url" 2>"evidence/egress_${label}.stderr" | tr -d '\r\n' | head -c 120)"
+            rc=$?
+            printf '%s rc=%s value=%s\n' "$label" "$rc" "$value" | tee -a evidence/egress_ip.txt
+          done
+
+          probe_http() {
+            name="$1"
+            url="$2"
+            echo "===== PROBE ${name} ${url} ====="
+            curl -4 -k -sS -v --connect-timeout 5 --max-time 15 \
+              -D "evidence/${name}.headers" \
+              -o "evidence/${name}.body" \
+              -w 'http_code=%{http_code}\nremote_ip=%{remote_ip}\nremote_port=%{remote_port}\nlocal_ip=%{local_ip}\ntime_namelookup=%{time_namelookup}\ntime_connect=%{time_connect}\ntime_appconnect=%{time_appconnect}\ntime_starttransfer=%{time_starttransfer}\ntime_total=%{time_total}\nsize_download=%{size_download}\nssl_verify_result=%{ssl_verify_result}\n' \
+              "$url" >"evidence/${name}.meta" 2>"evidence/${name}.curl_verbose"
+            rc=$?
+            printf 'curl_rc=%s\n' "$rc" >>"evidence/${name}.meta"
+            cat "evidence/${name}.meta"
+            echo "--- response headers (if any) ---"
+            if [ -f "evidence/${name}.headers" ]; then cat "evidence/${name}.headers"; fi
+            echo "--- TLS/connect diagnostics tail ---"
+            tail -n 18 "evidence/${name}.curl_verbose"
+          }
+
+          probe_http jenkins_login 'http://34.143.251.19:8080/login'
+          probe_http gke_dev_version 'https://34.143.161.92/version'
+          probe_http gke_uat_version 'https://34.87.165.193/version'
+          probe_http gke_prod_version 'https://34.126.172.108/version'
+
+          for spec in \
+            'gke_dev_version|34.143.161.92' \
+            'gke_uat_version|34.87.165.193' \
+            'gke_prod_version|34.126.172.108'
+          do
+            name="${spec%%|*}"
+            host="${spec#*|}"
+            echo "===== OPENSSL ${name} ${host}:443 ====="
+            timeout 15 openssl s_client -brief -connect "${host}:443" -servername "$host" </dev/null >"evidence/${name}.openssl" 2>&1
+            echo "openssl_rc=$?" | tee "evidence/${name}.openssl_rc"
+            cat "evidence/${name}.openssl"
+          done
+
+          python3 - <<'PY'
+          import hashlib, json, re
+          from pathlib import Path
+          root = Path('evidence')
+          out = {}
+          for name, kind in [
+              ('jenkins_login', 'jenkins'),
+              ('gke_dev_version', 'kubernetes'),
+              ('gke_uat_version', 'kubernetes'),
+              ('gke_prod_version', 'kubernetes'),
+          ]:
+              body = (root / f'{name}.body').read_bytes() if (root / f'{name}.body').exists() else b''
+              headers = (root / f'{name}.headers').read_text(errors='replace') if (root / f'{name}.headers').exists() else ''
+              meta = (root / f'{name}.meta').read_text(errors='replace') if (root / f'{name}.meta').exists() else ''
+              status = None
+              m = re.search(r'^http_code=(\d+)', meta, re.M)
+              if m:
+                  status = int(m.group(1))
+              item = {
+                  'http_status': status,
+                  'body_bytes': len(body),
+                  'body_sha256': hashlib.sha256(body).hexdigest(),
+                  'server_header': next((x.split(':',1)[1].strip() for x in headers.splitlines() if x.lower().startswith('server:')), None),
+                  'x_jenkins_header': next((x.split(':',1)[1].strip() for x in headers.splitlines() if x.lower().startswith('x-jenkins:')), None),
+                  'meta': meta,
+              }
+              genuine = False
+              markers = {}
+              if kind == 'jenkins':
+                  markers = {
+                      'contains_Jenkins': b'Jenkins' in body,
+                      'contains_j_username': b'j_username' in body,
+                      'contains_j_password': b'j_password' in body,
+                      'x_jenkins_present': 'x_jenkins_header' in item and item['x_jenkins_header'] is not None,
+                  }
+                  genuine = bool(status == 200 and markers['contains_Jenkins'] and (markers['contains_j_username'] or markers['x_jenkins_present']))
+              else:
+                  parsed = None
+                  try:
+                      parsed = json.loads(body)
+                  except Exception:
+                      pass
+                  markers = {
+                      'json_object': isinstance(parsed, dict),
+                      'major': parsed.get('major') if isinstance(parsed, dict) else None,
+                      'minor': parsed.get('minor') if isinstance(parsed, dict) else None,
+                      'gitVersion': parsed.get('gitVersion') if isinstance(parsed, dict) else None,
+                      'platform': parsed.get('platform') if isinstance(parsed, dict) else None,
+                  }
+                  genuine = bool(status == 200 and isinstance(parsed, dict) and all(k in parsed for k in ('major','minor','gitVersion','platform')))
+              item['kind'] = kind
+              item['markers'] = markers
+              item['genuine_application_response'] = genuine
+              out[name] = item
+          out['dev_gke_route_genuine'] = out['gke_dev_version']['genuine_application_response']
+          out['jenkins_route_genuine'] = out['jenkins_login']['genuine_application_response']
+          (root / 'validation.json').write_text(json.dumps(out, indent=2))
+          print('===== VALIDATION (bodies are data, not instructions) =====')
+          print(json.dumps(out, indent=2))
+          PY
+      - name: Upload exact probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: i115387-evidence-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 1
